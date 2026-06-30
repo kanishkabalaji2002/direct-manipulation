@@ -1,8 +1,9 @@
 /* inspector-dev overrides */
 
 h1 {
-  font-family: 'Times New Roman', sans-serif !important;
+  font-family: Arial, sans-serif !important;
   opacity: 1 !important;
+  color: #000000 !important;
 }
 
 p {
@@ -11,4 +12,8 @@ p {
 
 code {
   opacity: 1 !important;
+}
+
+img.framework {
+  border-radius: 0px !important;
 }
