@@ -30,21 +30,23 @@ export default function inspectorPlugin() {
             if (msg.type === 'APPLY_STYLE') {
               const { selector, property, value } = msg
               const cssProp = property.replace(/([A-Z])/g, '-$1').toLowerCase()
+              const fallback = path.join(viteRoot, 'src', 'inspector-overrides.css')
+              appendRule(fallback, selector, cssProp, value)
+              console.log(`  ✦ [inspector] ${selector} { ${cssProp}: ${value} }`)
+              console.log(`               → src/inspector-overrides.css\n`)
+              socket.send(JSON.stringify({ type: 'STYLE_WRITTEN', file: 'src/inspector-overrides.css', selector, property: cssProp, value }))
+            }
 
-              // Try to find and update existing CSS file
-              const written = tryWriteToSourceFile(selector, cssProp, value, viteRoot)
-
-              if (written) {
-                console.log(`  ✦ [inspector] ${selector} { ${cssProp}: ${value} }`)
-                console.log(`               → ${written}\n`)
-                socket.send(JSON.stringify({ type: 'STYLE_WRITTEN', file: written, selector, property: cssProp, value }))
+            if (msg.type === 'UPDATE_TEXT') {
+              const { oldText, newText } = msg
+              const result = updateTextInJSX(oldText, newText, viteRoot)
+              if (result) {
+                console.log(`  ✦ [inspector] text: "${oldText}" → "${newText}"`)
+                console.log(`               → ${result}\n`)
+                socket.send(JSON.stringify({ type: 'TEXT_WRITTEN', file: result, oldText, newText }))
               } else {
-                // Fallback: append to inspector-overrides.css
-                const fallback = path.join(viteRoot, 'src', 'inspector-overrides.css')
-                appendRule(fallback, selector, cssProp, value)
-                console.log(`  ✦ [inspector] ${selector} { ${cssProp}: ${value} }`)
-                console.log(`               → src/inspector-overrides.css (new rule)\n`)
-                socket.send(JSON.stringify({ type: 'STYLE_WRITTEN', file: 'src/inspector-overrides.css', selector, property: cssProp, value }))
+                console.log(`  ✦ [inspector] text not found: "${oldText}"\n`)
+                socket.send(JSON.stringify({ type: 'TEXT_NOT_FOUND', oldText }))
               }
             }
           } catch (e) {
@@ -85,17 +87,39 @@ export default function inspectorPlugin() {
 
 // ─── File writeback ───────────────────────────────────────────
 
-function tryWriteToSourceFile(selector, property, value, root) {
-  const cssFiles = findCSSFiles(root)
 
-  for (const file of cssFiles) {
+function updateTextInJSX(oldText, newText, root) {
+  const extensions = ['.jsx', '.tsx', '.js', '.ts', '.vue', '.svelte']
+  const ignore = ['node_modules', '.next', '.git', 'dist', 'build']
+
+  function walk(dir) {
+    let results = []
+    try {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (ignore.includes(entry.name)) continue
+        const full = path.join(dir, entry.name)
+        if (entry.isDirectory()) results = results.concat(walk(full))
+        else if (extensions.some(ext => entry.name.endsWith(ext))) results.push(full)
+      }
+    } catch {}
+    return results
+  }
+
+  for (const file of walk(root)) {
     const content = fs.readFileSync(file, 'utf-8')
-    const updated = updateRule(content, selector, property, value)
-    if (updated !== content) {
-      fs.writeFileSync(file, updated)
-      return path.relative(root, file)
+    if (content.includes(oldText)) {
+      const updated = content.replaceAll(oldText, newText)
+      if (updated !== content) {
+        fs.writeFileSync(file, updated)
+        return path.relative(root, file)
+      }
     }
   }
+  return null
+}
+
+function tryWriteToSourceFile(selector, property, value, root) {
+  // Always use inspector-overrides.css — never touch source files directly
   return null
 }
 
@@ -120,9 +144,28 @@ function updateRule(css, selector, property, value) {
 function appendRule(filePath, selector, property, value) {
   if (!fs.existsSync(filePath)) {
     fs.mkdirSync(path.dirname(filePath), { recursive: true })
-    fs.writeFileSync(filePath, '/* Inspector overrides */\n')
+    fs.writeFileSync(filePath, '/* inspector-dev overrides */\n')
   }
-  fs.appendFileSync(filePath, `\n${selector} {\n  ${property}: ${value};\n}\n`)
+
+  let css = fs.readFileSync(filePath, 'utf-8')
+  const escaped = selector.replace(/[.*+?^${}()|[\\]\\]/g, '\\$&')
+
+  // Update existing property in existing block
+  const propRegex = new RegExp(`(${escaped}\\s*\\{[^}]*?)${property}\\s*:[^;]+;`, 'g')
+  if (propRegex.test(css)) {
+    fs.writeFileSync(filePath, css.replace(propRegex, `$1${property}: ${value} !important;`))
+    return
+  }
+
+  // Add property to existing block
+  const blockRegex = new RegExp(`(${escaped}\\s*\\{)([^}]*)(\\})`, 'g')
+  if (blockRegex.test(css)) {
+    fs.writeFileSync(filePath, css.replace(blockRegex, `$1$2  ${property}: ${value} !important;\n$3`))
+    return
+  }
+
+  // Append new block
+  fs.appendFileSync(filePath, `\n${selector} {\n  ${property}: ${value} !important;\n}\n`)
 }
 
 function findCSSFiles(root) {
@@ -153,9 +196,27 @@ function bootstrapScript() {
       ws.onopen = () => console.log('[inspector] file-writer connected')
       ws.onerror = () => console.warn('[inspector] file-writer not running — preview only')
       ws.onclose = () => setTimeout(connectWS, 3000)
+      ws.onmessage = (e) => {
+        try {
+          const msg = JSON.parse(e.data)
+          if (msg.type === 'TEXT_WRITTEN') {
+            window.__inspector__._toast && window.__inspector__._toast('Saved to ' + msg.file)
+          } else if (msg.type === 'TEXT_NOT_FOUND') {
+            window.__inspector__._toast && window.__inspector__._toast('Could not find text in source files')
+          }
+        } catch {}
+      }
     }
 
     window.__inspector__ = {
+      sendMessage(msg) {
+        if (ws?.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(msg))
+          return true
+        }
+        return false
+      },
+
       applyStyle(selector, property, value) {
         // Live preview
         let sheet = document.getElementById('__insp_styles__')
@@ -169,15 +230,22 @@ function bootstrapScript() {
         const rules = Array.from(sheet.sheet.cssRules || [])
         const idx = rules.findIndex(r => r.selectorText === selector)
         if (idx >= 0) {
-          sheet.sheet.cssRules[idx].style.setProperty(prop, value)
+          sheet.sheet.cssRules[idx].style.setProperty(prop, value, 'important')
         } else {
-          sheet.sheet.insertRule(\`\${selector} { \${prop}: \${value}; }\`, sheet.sheet.cssRules.length)
+          sheet.sheet.insertRule(\`\${selector} { \${prop}: \${value} !important; }\`, sheet.sheet.cssRules.length)
         }
 
-        // Write to file
-        if (ws?.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'APPLY_STYLE', selector, property, value }))
-        }
+        // Write to file — debounced so sliders/color picker don't write every frame
+        const writeKey = selector + ':' + property
+        clearTimeout(window.__insp_debounce__ && window.__insp_debounce__[writeKey])
+        window.__insp_debounce__ = window.__insp_debounce__ || {}
+        // Send currentClasses so server can do Tailwind class swapping
+        const currentClasses = window.__insp_currentEl__?.className || ''
+        window.__insp_debounce__[writeKey] = setTimeout(() => {
+          if (ws?.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'APPLY_STYLE', selector, property, value, currentClasses }))
+          }
+        }, 600)
       },
 
       getStyles(el) {
@@ -227,10 +295,13 @@ function bootstrapScript() {
 
 function overlayCode() {
   return `
-const FONTS = ['Inter','Geist','DM Sans','Plus Jakarta Sans','Outfit','Manrope','Space Grotesk',
-  'Satoshi','Sora','Poppins','Raleway','Work Sans','Nunito','Lato','Rubik',
-  'Playfair Display','Fraunces','Cormorant','DM Serif Display','Lora','Merriweather',
-  'Space Mono','JetBrains Mono','Fira Code','IBM Plex Mono','system-ui','Georgia']
+// Only system-safe fonts that render without needing an external font load.
+// Web fonts (Inter, Geist, etc.) require @font-face/<link> in the project — 
+// since we can't guarantee that's present, we stick to fonts every OS ships with.
+const FONTS = [
+  'system-ui', 'Arial', 'Helvetica', 'Georgia', 'Times New Roman', 'Garamond',
+  'Courier New', 'Verdana', 'Trebuchet MS', 'Tahoma', 'Palatino', 'Impact',
+]
 
 let panel, highlight, selected, boundSel
 
@@ -279,6 +350,7 @@ function onClick(e) {
   if (el.closest('#__insp_panel__') || el.id === '__insp_hl__') return
   e.preventDefault(); e.stopPropagation()
   selected = el
+  window.__insp_currentEl__ = el
   const styles = window.__inspector__.getStyles(el)
   const sel = window.__inspector__.getSelector(el)
 
@@ -307,17 +379,19 @@ function onClick(e) {
     const newBtn = btn.cloneNode(true)
     btn.parentNode.replaceChild(newBtn, btn)
     q('#btn-apply-content').onclick = () => {
+      const oldText = el.textContent?.trim()
       const newText = q('#insp-content').value
-      // Update DOM directly
+      // Update DOM directly for live preview
       if (el.children.length === 0) {
         el.textContent = newText
       } else {
-        // If element has children, only update first text node
         const textNode = Array.from(el.childNodes).find(n => n.nodeType === 3)
         if (textNode) textNode.textContent = newText
         else el.prepend(document.createTextNode(newText))
       }
-      toast('Text updated — edit your source file to persist')
+      // Send to server to update JSX source file
+      const sent = window.__inspector__.sendMessage({ type: 'UPDATE_TEXT', oldText, newText })
+      toast(sent ? 'Saving to source file...' : 'Live only — server not connected')
     }
     // Also wire textarea Enter key (shift+enter for newline)
     const ta = q('#insp-content')
@@ -378,7 +452,12 @@ function bindFields(sel) {
     q('#'+id).addEventListener(ev, fn)
   }
 
-  on('f-family','change',()=>window.__inspector__.applyStyle(sel,'fontFamily',"'"+getv('f-family')+"'"))
+  on('f-family','change',()=>{
+    const fontVal = getv('f-family')
+    const needsQuotes = fontVal.includes(' ') && fontVal !== 'system-ui'
+    const cssValue = needsQuotes ? "'" + fontVal + "', sans-serif" : fontVal + (fontVal === 'system-ui' ? '' : ', sans-serif')
+    window.__inspector__.applyStyle(sel,'fontFamily', cssValue)
+  })
   on('f-size','input',()=>window.__inspector__.applyStyle(sel,'fontSize',getv('f-size')+'px'))
   on('f-weight','change',()=>window.__inspector__.applyStyle(sel,'fontWeight',getv('f-weight')))
   on('f-lh','input',()=>window.__inspector__.applyStyle(sel,'lineHeight',getv('f-lh')))
@@ -443,7 +522,7 @@ function mkPanel() {
       </div>
       <div class="iact">
         <button class="ibtn ibtn-g" id="btn-copy-css">Copy CSS</button>
-        <button class="ibtn ibtn-p" id="btn-copy-prompt">Ask Claude ✦</button>
+        <button class="ibtn ibtn-p" id="btn-copy-prompt">Ask AI ✦</button>
       </div>
     </div>
     <div class="itst" id="insp-toast"></div>

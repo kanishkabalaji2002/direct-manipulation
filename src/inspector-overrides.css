@@ -1,6 +1,14 @@
-/* Inspector overrides */
+/* inspector-dev overrides */
 
 h1 {
-  font-size: 64px;
-  color: #7c6ff7;
+  font-family: 'Courier New', sans-serif !important;
+  opacity: 0.52 !important;
+}
+
+p {
+  opacity: 1 !important;
+}
+
+code {
+  opacity: 1 !important;
 }
